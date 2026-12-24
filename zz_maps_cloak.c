@@ -139,7 +139,7 @@ static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
     unsigned long prot = (unsigned long)syscall_argn(args, 2);
     unsigned long pg   = addr & ~0xFFFUL;
     int i, slot = -1;
-    if (target_tgid <= 0) return;
+    if (target_tgid < 0) return;
 
     /* ① prot=7, len∈[0x400,0x500]：记下框架装 inline hook 的 RWX 页 */
     if (prot == 7 && len >= 0x400UL && len <= 0x500UL) {
