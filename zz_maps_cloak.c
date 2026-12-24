@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.15");
+KPM_VERSION("1.0.16");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -292,7 +292,8 @@ static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
 {
     unsigned long addr, len, prot, pg;
     int i, slot = -1;
-    if (target_tgid < 0) return;
+    if (target_tgid <= 0 || kf_task_pid_nr_ns == 0) return;
+    if ((int)kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
     addr = (unsigned long)syscall_argn(args, 0);
     len  = (unsigned long)syscall_argn(args, 1);
     prot = (unsigned long)syscall_argn(args, 2);
@@ -392,7 +393,7 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         else zz_mprotect_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.15 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.16 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
