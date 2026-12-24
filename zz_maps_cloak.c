@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.12");
+KPM_VERSION("1.0.13");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -276,6 +276,23 @@ static void zz_after(hook_fargs2_t *args, void *udata)
 
 static int zz_kill_hooked = 0;
 static unsigned long zz_kill_skips = 0;
+static int zz_exitgrp_hooked = 0;
+static unsigned long zz_exitgrp_diag = 0;
+
+/* 只读诊断：__NR_exit_group 入口，不改返回值/不跳原始 syscall。
+   仅在进程真正走到 exit_group 时打一行，可确认 KPM hook 自身是否改变启动结果。*/
+static void zz_exitgrp_before(hook_fargs4_t *args, void *udata)
+{
+    int pid;
+    long status;
+    if (kf_task_pid_nr_ns == 0) return;
+    pid = (int)kf_task_pid_nr_ns((void *)current, 1, 0);
+    status = (long)syscall_argn(args, 0);
+    zz_exitgrp_diag++;
+    if (zz_exitgrp_diag <= 20)
+        pr_info("[zzmapscloak] exit_group pid=%d status=%ld hits=%lu kill_skips=%lu\n",
+                pid, status, cloak_hits, zz_kill_skips);
+}
 
 /*
  * 对目标进程自身的 kill(9) 拦截并返回 -1（跳过原始 syscall），
@@ -317,8 +334,13 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         if (kerr) pr_info("[zzmapscloak] hook_syscalln kill failed err=%d\n", (int)kerr);
         else zz_kill_hooked = 1;
     }
+    {
+        hook_err_t kerr = hook_syscalln(__NR_exit_group, 1, zz_exitgrp_before, 0, 0);
+        if (kerr) pr_info("[zzmapscloak] hook_syscalln exit_group failed err=%d\n", (int)kerr);
+        else zz_exitgrp_hooked = 1;
+    }
 
-    pr_info("[zzmapscloak] init version=1.0.12 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.13 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
@@ -337,7 +359,8 @@ static long zz_exit(void *__user reserved)
     if (kf_show_map_vma != 0) hook_unwrap(kf_show_map_vma, zz_before, zz_after);
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
     if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
-    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu\n", cloak_hits, zz_kill_skips);
+    if (zz_exitgrp_hooked) { unhook_syscalln(__NR_exit_group, zz_exitgrp_before, 0); zz_exitgrp_hooked = 0; }
+    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu exitgrp_diag=%lu\n", cloak_hits, zz_kill_skips, zz_exitgrp_diag);
     return 0;
 }
 
