@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.13");
+KPM_VERSION("1.0.14");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -279,6 +279,53 @@ static unsigned long zz_kill_skips = 0;
 static int zz_exitgrp_hooked = 0;
 static unsigned long zz_exitgrp_diag = 0;
 
+/* ---- 1.0.14: 只拦「VMP W^X 守卫把 Vector inline hook 页从 RWX 收回为 R-X」这一步。
+   先记录 prot=7 (RWX) 的页；若随后同一页收到 prot=5 (R-X) + len=4096，
+   则跳过原始 syscall 并返回 0，让 hook 页保持 RWX。其余 mprotect 全量放行。---- */
+#define ZZ_RWX_SLOTS 8
+static unsigned long zz_rwx_pages[ZZ_RWX_SLOTS];
+static int zz_mprotect_hooked = 0;
+static unsigned long zz_rwx_guard_hits = 0;
+static unsigned long zz_rwx_track_hits = 0;
+
+static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
+{
+    unsigned long addr, len, prot, pg;
+    int i, slot = -1;
+    if (target_tgid < 0) return;
+    addr = (unsigned long)syscall_argn(args, 0);
+    len  = (unsigned long)syscall_argn(args, 1);
+    prot = (unsigned long)syscall_argn(args, 2);
+    pg = addr & ~0xFFFUL;
+
+    if (prot == 7 && len >= 0x100UL && len <= 0x100000UL) {
+        for (i = 0; i < ZZ_RWX_SLOTS; i++) {
+            if (zz_rwx_pages[i] == pg) return;
+            if (zz_rwx_pages[i] == 0 && slot < 0) slot = i;
+        }
+        if (slot >= 0) {
+            zz_rwx_pages[slot] = pg;
+            zz_rwx_track_hits++;
+            if (zz_rwx_track_hits <= 10)
+                pr_info("[zzmapscloak] rwx track #%lu slot=%d page=%lx len=%lx\n",
+                        zz_rwx_track_hits, slot, pg, len);
+        }
+        return;
+    }
+    if (prot == 5 && len == 0x1000UL) {
+        for (i = 0; i < ZZ_RWX_SLOTS; i++) {
+            if (zz_rwx_pages[i] != pg) continue;
+            args->skip_origin = 1;
+            args->ret = 0;
+            zz_rwx_guard_hits++;
+            if (zz_rwx_guard_hits <= 10)
+                pr_info("[zzmapscloak] rwx guard keep page=%lx guard#%lu\n",
+                        pg, zz_rwx_guard_hits);
+            return;
+        }
+    }
+}
+
 /* 只读诊断：__NR_exit_group 入口，不改返回值/不跳原始 syscall。
    仅在进程真正走到 exit_group 时打一行，可确认 KPM hook 自身是否改变启动结果。*/
 static void zz_exitgrp_before(hook_fargs4_t *args, void *udata)
@@ -339,8 +386,13 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         if (kerr) pr_info("[zzmapscloak] hook_syscalln exit_group failed err=%d\n", (int)kerr);
         else zz_exitgrp_hooked = 1;
     }
+    {
+        hook_err_t kerr = hook_syscalln(__NR_mprotect, 4, zz_mprotect_before, 0, 0);
+        if (kerr) pr_info("[zzmapscloak] hook_syscalln mprotect failed err=%d\n", (int)kerr);
+        else zz_mprotect_hooked = 1;
+    }
 
-    pr_info("[zzmapscloak] init version=1.0.13 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.14 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
@@ -360,7 +412,9 @@ static long zz_exit(void *__user reserved)
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
     if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
     if (zz_exitgrp_hooked) { unhook_syscalln(__NR_exit_group, zz_exitgrp_before, 0); zz_exitgrp_hooked = 0; }
-    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu exitgrp_diag=%lu\n", cloak_hits, zz_kill_skips, zz_exitgrp_diag);
+    if (zz_mprotect_hooked) { unhook_syscalln(__NR_mprotect, zz_mprotect_before, 0); zz_mprotect_hooked = 0; }
+    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu exitgrp_diag=%lu rwx_track=%lu rwx_guard=%lu\n",
+            cloak_hits, zz_kill_skips, zz_exitgrp_diag, zz_rwx_track_hits, zz_rwx_guard_hits);
     return 0;
 }
 
