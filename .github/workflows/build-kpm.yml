@@ -1,0 +1,56 @@
+name: build-zzmapscloak
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v4
+
+      - name: Checkout mkpms build harness
+        run: |
+          git clone --depth 1 https://github.com/scllqk/mkpms.git mkpms
+          cd mkpms
+          git submodule update --init --recursive
+          cd ..
+          mkdir -p mkpms/kpms/zzmapscloak
+          cp zz_maps_cloak.c CMakeLists.txt mkpms/kpms/zzmapscloak/
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu cmake make
+          aarch64-linux-gnu-gcc --version
+
+      - name: Build zzmapscloak.kpm
+        run: |
+          cmake -S mkpms -B mkpms/build \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build mkpms/build --target zzmapscloak.kpm -j"$(nproc)"
+          ls -l mkpms/build/kpms/zzmapscloak/zzmapscloak.kpm
+
+      - name: Smoke check
+        run: |
+          H=mkpms/build/kpms/zzmapscloak/zzmapscloak.kpm
+          test -s "$H"
+          aarch64-linux-gnu-nm "$H" | grep -q "kpm_initcall"
+          strings -a "$H" | grep -q "version=1.0.7"
+          strings -a "$H" | grep -q "frida-agent-64.so"
+          strings -a "$H" | grep -q "re.frida.server"
+          echo SMOKE-OK
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zzmapscloak-${{ github.sha }}
+          path: mkpms/build/kpms/zzmapscloak/zzmapscloak.kpm
+          if-no-files-found: error
+          retention-days: 7
