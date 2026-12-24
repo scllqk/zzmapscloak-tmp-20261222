@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.11");
+KPM_VERSION("1.0.12");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -148,22 +148,29 @@ static int zz_hide_ro_art(char *line, unsigned long len)
     static const char needle[] = "/apex/com.android.art/lib64/libart.so";
     static const char repl[]   = "/apex/com.android.art/lib64/libarX.so";
     static const char ro[]     = " r--";
-    static const char sz[]     = "c3c000";
     const char *hit, *rohit;
-    unsigned long off;
-    static unsigned long diag = 0, seen = 0;
+    unsigned long off, start = 0, end = 0, i = 0;
+    int w, h;
+    static unsigned long diag = 0;
 
     if (len < sizeof(needle)) return 0;
+    /* maps 行不含大小字段，需从 "start-end" 解析出区间长度 */
+    w = 0;
+    while (i < len && (h = zz_hexv(line[i])) >= 0 && w < 16) {
+        start = (start << 4) | (unsigned long)h;
+        i++; w++;
+    }
+    if (w == 0 || i >= len || line[i] != '-') return 0;
+    i++; w = 0;
+    while (i < len && (h = zz_hexv(line[i])) >= 0 && w < 16) {
+        end = (end << 4) | (unsigned long)h;
+        i++; w++;
+    }
+    if (w == 0 || end <= start || end - start < 0xc00000UL) return 0;
     hit = zz_find(line, len, needle, sizeof(needle) - 1);
     if (hit == 0) return 0;
     rohit = zz_find(line, (unsigned long)(hit - line), ro, sizeof(ro) - 1);
     if (rohit == 0) return 0;
-    seen++;
-    if (seen <= 8)
-        pr_info("[zzmapscloak] ro art seen #%lu len=%lu: %.*s\n",
-                seen, len, (int)(len > 200 ? 200 : len), line);
-    /* 只命中整文件只读映射（大小与设备 libart.so 页对齐长度一致） */
-    if (zz_find(line, len, sz, sizeof(sz) - 1) == 0) return 0;
     off = (unsigned long)(hit - line);
     {
         unsigned int k;
@@ -172,7 +179,8 @@ static int zz_hide_ro_art(char *line, unsigned long len)
     cloak_hits++;
     diag++;
     if (diag <= 5)
-        pr_info("[zzmapscloak] ro art rewrite #%lu len=%lu\n", diag, len);
+        pr_info("[zzmapscloak] ro art rewrite #%lu size=%lx len=%lu\n",
+                diag, end - start, len);
     return 1;
 }
 
@@ -310,7 +318,7 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         else zz_kill_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.11 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.12 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
