@@ -17,10 +17,15 @@
 #include <ktypes.h>
 #include <asm/current.h>
 #include <linux/printk.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/fs.h>
+#include <linux/dcache.h>
+#include <linux/errno.h>
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.7");
+KPM_VERSION("1.0.8");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -232,6 +237,63 @@ static void zz_after(hook_fargs2_t *args, void *udata)
 
 static int zz_kill_hooked = 0;
 static unsigned long zz_kill_skips = 0;
+static int zz_mprotect_hooked = 0;
+static unsigned long zz_mprotect_fixes = 0;
+static int (*kf_mprotect_fixup)(struct vm_area_struct *, struct vm_area_struct **,
+                                unsigned long, unsigned long, unsigned long) = 0;
+static void (*kf_down_write)(struct rw_semaphore *) = 0;
+static void (*kf_up_write)(struct rw_semaphore *) = 0;
+
+/*
+ * 外部框架将 libart.so 拆出一份只读映射时，目标进程试图对其
+ * mprotect(PROT_RWX) 写内联跳板会被 execmod 拒绝（EACCES），
+ * 随后直接写该页触发 SIGSEGV。这里在 syscall 入口识别该情形，
+ * 仅给该 VMA 补写权限并跳过会被拒绝的原 mprotect。
+ */
+static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
+{
+    unsigned long addr, len, prot, end;
+    struct vm_area_struct *vma = 0, *prev = 0, *pprev;
+    struct mm_struct *mm;
+    char path[256], *p;
+    int rc;
+
+    if (target_tgid <= 0 || kf_task_pid_nr_ns == 0 ||
+        (int)kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
+    addr = (unsigned long)syscall_argn(args, 0);
+    len  = (unsigned long)syscall_argn(args, 1);
+    prot = (unsigned long)syscall_argn(args, 2);
+    if (!(prot & PROT_EXEC) || len == 0 || kf_mprotect_fixup == 0 ||
+        kf_down_write == 0 || kf_up_write == 0) return;
+    mm = current->mm;
+    if (mm == 0) return;
+    end = addr + len;
+    if (end <= addr) return;
+
+    kf_down_write(&mm->mmap_sem);
+    vma = find_vma_prev(mm, addr, &prev);
+    pprev = prev ? prev : vma;
+    if (!vma || addr < vma->vm_start || (vma->vm_flags & VM_EXEC) || !vma->vm_file) {
+        kf_up_write(&mm->mmap_sem);
+        return;
+    }
+    p = d_path(&vma->vm_file->f_path, path, sizeof(path));
+    if (IS_ERR(p) || strstr(p, "libart.so") == 0) {
+        kf_up_write(&mm->mmap_sem);
+        return;
+    }
+    if (end > vma->vm_end) end = vma->vm_end;
+    rc = kf_mprotect_fixup(vma, &pprev, addr, end,
+                           vma->vm_flags | VM_WRITE | VM_MAYWRITE);
+    kf_up_write(&mm->mmap_sem);
+    if (rc != 0) return;
+    args->skip_origin = 1;
+    args->ret = 0;
+    zz_mprotect_fixes++;
+    if (zz_mprotect_fixes <= 10)
+        pr_info("[zzmapscloak] mprotect libart rw addr=%lx len=%lx fix=%lu\n",
+                addr, end - addr, zz_mprotect_fixes);
+}
 
 /*
  * 对目标进程自身的 kill(9) 拦截并返回 -1（跳过原始 syscall），
@@ -259,6 +321,9 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         kallsyms_lookup_name("__task_pid_nr_ns");
     kf_show_map_vma = (void *)kallsyms_lookup_name("show_map_vma");
     kf_show_smap = (void *)kallsyms_lookup_name("show_smap");
+    kf_mprotect_fixup = (void *)kallsyms_lookup_name("mprotect_fixup");
+    kf_down_write = (void *)kallsyms_lookup_name("down_write");
+    kf_up_write = (void *)kallsyms_lookup_name("up_write");
 
     if (kf_show_map_vma == 0) {
         pr_info("[zzmapscloak] show_map_vma not found, abort\n");
@@ -268,13 +333,19 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
     if (kf_show_smap != 0)
         hook_wrap2(kf_show_smap, zz_before, zz_after, 0);
 
+    if (kf_mprotect_fixup != 0 && kf_down_write != 0 && kf_up_write != 0) {
+        hook_err_t kerr = hook_syscalln(__NR_mprotect, 3, zz_mprotect_before, 0, 0);
+        if (kerr) pr_info("[zzmapscloak] hook_syscalln mprotect failed err=%d\n", (int)kerr);
+        else zz_mprotect_hooked = 1;
+    }
+
     {
         hook_err_t kerr = hook_syscalln(__NR_kill, 2, zz_kill_before, 0, 0);
         if (kerr) pr_info("[zzmapscloak] hook_syscalln kill failed err=%d\n", (int)kerr);
         else zz_kill_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.7 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.8 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
@@ -293,7 +364,9 @@ static long zz_exit(void *__user reserved)
     if (kf_show_map_vma != 0) hook_unwrap(kf_show_map_vma, zz_before, zz_after);
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
     if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
-    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu\n", cloak_hits, zz_kill_skips);
+    if (zz_mprotect_hooked) { unhook_syscalln(__NR_mprotect, zz_mprotect_before, 0); zz_mprotect_hooked = 0; }
+    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu mprotect_fixes=%lu\n",
+            cloak_hits, zz_kill_skips, zz_mprotect_fixes);
     return 0;
 }
 
