@@ -17,18 +17,10 @@
 #include <ktypes.h>
 #include <asm/current.h>
 #include <linux/printk.h>
-#include <linux/ptrace.h>
-#include <linux/string.h>
 #include <syscall.h>
 
-#ifndef PROT_READ
-#define PROT_READ  0x1
-#define PROT_WRITE 0x2
-#define PROT_EXEC  0x4
-#endif
-
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.8");
+KPM_VERSION("1.0.9");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -149,15 +141,42 @@ static int is_target_reader(void)
     return kf_task_pid_nr_ns((void *)current, 1, 0) == target_tgid;
 }
 
-/* 单行等长改写：把命中的 needle 逐字节替换成空格，行长完全不变；命中行随后
-   整段归一为匿名映射行（offset/dev/inode 全改 00000000 00:00 0，路径填充空格），
-   避免残留 /memfd:、"(deleted)"、畸形 offset 等新的可检测特征。*/
+/* 等长改掉额外的整文件只读 ART 映射路径（r-- 且大段），使按路径找 ART 段的扫描
+   只看到系统正常分段映射；行长、行数、m->count 全不变。*/
+static int zz_hide_ro_art(char *line, unsigned long len)
+{
+    static const char needle[] = "/apex/com.android.art/lib64/libart.so";
+    static const char repl[]   = "/apex/com.android.art/lib64/libarX.so";
+    static const char ro[]     = " r--";
+    static const char sz[]     = "c3c000";
+    const char *hit, *rohit;
+    unsigned long off;
+
+    if (len < sizeof(needle)) return 0;
+    hit = zz_find(line, len, needle, sizeof(needle) - 1);
+    if (hit == 0) return 0;
+    rohit = zz_find(line, (unsigned long)(hit - line), ro, sizeof(ro) - 1);
+    if (rohit == 0) return 0;
+    /* 只命中整文件只读映射（大小与设备 libart.so 页对齐长度一致） */
+    if (zz_find(line, len, sz, sizeof(sz) - 1) == 0) return 0;
+    off = (unsigned long)(hit - line);
+    {
+        unsigned int k;
+        for (k = 0; k < sizeof(repl) - 1; k++) line[off + k] = repl[k];
+    }
+    cloak_hits++;
+    return 1;
+}
+
 static void zz_blank(char *p, unsigned int n)
 {
     unsigned int k;
     for (k = 0; k < n; k++) p[k] = ' ';
 }
 
+/* 单行等长改写：把命中的 needle 逐字节替换成空格，行长完全不变；命中行随后
+   整段归一为匿名映射行（offset/dev/inode 全改 00000000 00:00 0，路径填充空格），
+   避免残留 /memfd:、"(deleted)"、畸形 offset 等新的可检测特征。*/
 static int zz_cloak_line(char *line, unsigned long len)
 {
     int changed = 0;
@@ -205,6 +224,7 @@ static int zz_cloak_line(char *line, unsigned long len)
     }
     /* 必须在 needle 归一之后再调（原始行 tail 含 offset/dev/inode/path） */
     changed += zz_fix_big_anon_rx(line, len);
+    changed += zz_hide_ro_art(line, len);
     return changed;
 }
 
@@ -240,49 +260,6 @@ static void zz_after(hook_fargs2_t *args, void *udata)
 
 static int zz_kill_hooked = 0;
 static unsigned long zz_kill_skips = 0;
-static int zz_mprotect_hooked = 0;
-static unsigned long zz_mprotect_fixes = 0;
-static long (*kf_sys_mprotect)(const struct pt_regs *) = 0;
-
-/*
- * 外部框架将部分代码映射拆成只读段后，目标进程尝试 mprotect(PROT_RWX)
- * 会被 execmod 拒绝（EACCES），随后直接写该页触发 SIGSEGV。
- * 这里只在该 syscall 真正返回 -EACCES、且请求含 PROT_EXEC 时，
- * 对同一区间以 PROT_READ|PROT_WRITE 重试并把返回值改为 0。
- */
-static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
-{
-    args->local.data0 = (uint64_t)syscall_argn(args, 0);
-    args->local.data1 = (uint64_t)syscall_argn(args, 1);
-    args->local.data2 = (uint64_t)syscall_argn(args, 2);
-}
-
-static void zz_mprotect_after(hook_fargs4_t *args, void *udata)
-{
-    unsigned long addr, len, prot;
-    struct pt_regs regs;
-    long rc;
-
-    if (target_tgid <= 0 || kf_task_pid_nr_ns == 0 ||
-        (int)kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
-    if ((long)(args->ret) != -13) return;             /* -EACCES */
-    addr = (unsigned long)(args->local.data0);
-    len  = (unsigned long)(args->local.data1);
-    prot = (unsigned long)(args->local.data2);
-    if (!(prot & PROT_EXEC) || len == 0 || kf_sys_mprotect == 0) return;
-
-    memset(&regs, 0, sizeof(regs));
-    regs.regs[0] = addr;
-    regs.regs[1] = len;
-    regs.regs[2] = PROT_READ | PROT_WRITE;
-    rc = kf_sys_mprotect(&regs);
-    if (rc != 0) return;
-    args->ret = 0;
-    zz_mprotect_fixes++;
-    if (zz_mprotect_fixes <= 10)
-        pr_info("[zzmapscloak] mprotect rw addr=%lx len=%lx fix=%lu\n",
-                addr, len, zz_mprotect_fixes);
-}
 
 /*
  * 对目标进程自身的 kill(9) 拦截并返回 -1（跳过原始 syscall），
@@ -310,8 +287,6 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         kallsyms_lookup_name("__task_pid_nr_ns");
     kf_show_map_vma = (void *)kallsyms_lookup_name("show_map_vma");
     kf_show_smap = (void *)kallsyms_lookup_name("show_smap");
-    kf_sys_mprotect = (long (*)(const struct pt_regs *))
-        kallsyms_lookup_name("__arm64_sys_mprotect");
 
     if (kf_show_map_vma == 0) {
         pr_info("[zzmapscloak] show_map_vma not found, abort\n");
@@ -321,20 +296,13 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
     if (kf_show_smap != 0)
         hook_wrap2(kf_show_smap, zz_before, zz_after, 0);
 
-    if (kf_sys_mprotect != 0) {
-        hook_err_t kerr = hook_syscalln(__NR_mprotect, 3,
-                                        zz_mprotect_before, zz_mprotect_after, 0);
-        if (kerr) pr_info("[zzmapscloak] hook_syscalln mprotect failed err=%d\n", (int)kerr);
-        else zz_mprotect_hooked = 1;
-    }
-
     {
         hook_err_t kerr = hook_syscalln(__NR_kill, 2, zz_kill_before, 0, 0);
         if (kerr) pr_info("[zzmapscloak] hook_syscalln kill failed err=%d\n", (int)kerr);
         else zz_kill_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.8 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.7 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
@@ -353,9 +321,7 @@ static long zz_exit(void *__user reserved)
     if (kf_show_map_vma != 0) hook_unwrap(kf_show_map_vma, zz_before, zz_after);
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
     if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
-    if (zz_mprotect_hooked) { unhook_syscalln(__NR_mprotect, zz_mprotect_before, zz_mprotect_after); zz_mprotect_hooked = 0; }
-    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu mprotect_fixes=%lu\n",
-            cloak_hits, zz_kill_skips, zz_mprotect_fixes);
+    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu\n", cloak_hits, zz_kill_skips);
     return 0;
 }
 
