@@ -17,12 +17,15 @@
 #include <ktypes.h>
 #include <asm/current.h>
 #include <linux/printk.h>
-#include <linux/mm.h>
-#include <linux/mman.h>
-#include <linux/fs.h>
-#include <linux/dcache.h>
-#include <linux/errno.h>
+#include <linux/ptrace.h>
+#include <linux/string.h>
 #include <syscall.h>
+
+#ifndef PROT_READ
+#define PROT_READ  0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC  0x4
+#endif
 
 KPM_NAME("zzmapscloak");
 KPM_VERSION("1.0.8");
@@ -239,60 +242,46 @@ static int zz_kill_hooked = 0;
 static unsigned long zz_kill_skips = 0;
 static int zz_mprotect_hooked = 0;
 static unsigned long zz_mprotect_fixes = 0;
-static int (*kf_mprotect_fixup)(struct vm_area_struct *, struct vm_area_struct **,
-                                unsigned long, unsigned long, unsigned long) = 0;
-static void (*kf_down_write)(struct rw_semaphore *) = 0;
-static void (*kf_up_write)(struct rw_semaphore *) = 0;
+static long (*kf_sys_mprotect)(const struct pt_regs *) = 0;
 
 /*
- * 外部框架将 libart.so 拆出一份只读映射时，目标进程试图对其
- * mprotect(PROT_RWX) 写内联跳板会被 execmod 拒绝（EACCES），
- * 随后直接写该页触发 SIGSEGV。这里在 syscall 入口识别该情形，
- * 仅给该 VMA 补写权限并跳过会被拒绝的原 mprotect。
+ * 外部框架将部分代码映射拆成只读段后，目标进程尝试 mprotect(PROT_RWX)
+ * 会被 execmod 拒绝（EACCES），随后直接写该页触发 SIGSEGV。
+ * 这里只在该 syscall 真正返回 -EACCES、且请求含 PROT_EXEC 时，
+ * 对同一区间以 PROT_READ|PROT_WRITE 重试并把返回值改为 0。
  */
 static void zz_mprotect_before(hook_fargs4_t *args, void *udata)
 {
-    unsigned long addr, len, prot, end;
-    struct vm_area_struct *vma = 0, *prev = 0, *pprev;
-    struct mm_struct *mm;
-    char path[256], *p;
-    int rc;
+    args->local.data0 = (uint64_t)syscall_argn(args, 0);
+    args->local.data1 = (uint64_t)syscall_argn(args, 1);
+    args->local.data2 = (uint64_t)syscall_argn(args, 2);
+}
+
+static void zz_mprotect_after(hook_fargs4_t *args, void *udata)
+{
+    unsigned long addr, len, prot;
+    struct pt_regs regs;
+    long rc;
 
     if (target_tgid <= 0 || kf_task_pid_nr_ns == 0 ||
         (int)kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
-    addr = (unsigned long)syscall_argn(args, 0);
-    len  = (unsigned long)syscall_argn(args, 1);
-    prot = (unsigned long)syscall_argn(args, 2);
-    if (!(prot & PROT_EXEC) || len == 0 || kf_mprotect_fixup == 0 ||
-        kf_down_write == 0 || kf_up_write == 0) return;
-    mm = current->mm;
-    if (mm == 0) return;
-    end = addr + len;
-    if (end <= addr) return;
+    if ((long)(args->ret) != -13) return;             /* -EACCES */
+    addr = (unsigned long)(args->local.data0);
+    len  = (unsigned long)(args->local.data1);
+    prot = (unsigned long)(args->local.data2);
+    if (!(prot & PROT_EXEC) || len == 0 || kf_sys_mprotect == 0) return;
 
-    kf_down_write(&mm->mmap_sem);
-    vma = find_vma_prev(mm, addr, &prev);
-    pprev = prev ? prev : vma;
-    if (!vma || addr < vma->vm_start || (vma->vm_flags & VM_EXEC) || !vma->vm_file) {
-        kf_up_write(&mm->mmap_sem);
-        return;
-    }
-    p = d_path(&vma->vm_file->f_path, path, sizeof(path));
-    if (IS_ERR(p) || strstr(p, "libart.so") == 0) {
-        kf_up_write(&mm->mmap_sem);
-        return;
-    }
-    if (end > vma->vm_end) end = vma->vm_end;
-    rc = kf_mprotect_fixup(vma, &pprev, addr, end,
-                           vma->vm_flags | VM_WRITE | VM_MAYWRITE);
-    kf_up_write(&mm->mmap_sem);
+    memset(&regs, 0, sizeof(regs));
+    regs.regs[0] = addr;
+    regs.regs[1] = len;
+    regs.regs[2] = PROT_READ | PROT_WRITE;
+    rc = kf_sys_mprotect(&regs);
     if (rc != 0) return;
-    args->skip_origin = 1;
     args->ret = 0;
     zz_mprotect_fixes++;
     if (zz_mprotect_fixes <= 10)
-        pr_info("[zzmapscloak] mprotect libart rw addr=%lx len=%lx fix=%lu\n",
-                addr, end - addr, zz_mprotect_fixes);
+        pr_info("[zzmapscloak] mprotect rw addr=%lx len=%lx fix=%lu\n",
+                addr, len, zz_mprotect_fixes);
 }
 
 /*
@@ -321,9 +310,8 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         kallsyms_lookup_name("__task_pid_nr_ns");
     kf_show_map_vma = (void *)kallsyms_lookup_name("show_map_vma");
     kf_show_smap = (void *)kallsyms_lookup_name("show_smap");
-    kf_mprotect_fixup = (void *)kallsyms_lookup_name("mprotect_fixup");
-    kf_down_write = (void *)kallsyms_lookup_name("down_write");
-    kf_up_write = (void *)kallsyms_lookup_name("up_write");
+    kf_sys_mprotect = (long (*)(const struct pt_regs *))
+        kallsyms_lookup_name("__arm64_sys_mprotect");
 
     if (kf_show_map_vma == 0) {
         pr_info("[zzmapscloak] show_map_vma not found, abort\n");
@@ -333,8 +321,9 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
     if (kf_show_smap != 0)
         hook_wrap2(kf_show_smap, zz_before, zz_after, 0);
 
-    if (kf_mprotect_fixup != 0 && kf_down_write != 0 && kf_up_write != 0) {
-        hook_err_t kerr = hook_syscalln(__NR_mprotect, 3, zz_mprotect_before, 0, 0);
+    if (kf_sys_mprotect != 0) {
+        hook_err_t kerr = hook_syscalln(__NR_mprotect, 3,
+                                        zz_mprotect_before, zz_mprotect_after, 0);
         if (kerr) pr_info("[zzmapscloak] hook_syscalln mprotect failed err=%d\n", (int)kerr);
         else zz_mprotect_hooked = 1;
     }
@@ -364,7 +353,7 @@ static long zz_exit(void *__user reserved)
     if (kf_show_map_vma != 0) hook_unwrap(kf_show_map_vma, zz_before, zz_after);
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
     if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
-    if (zz_mprotect_hooked) { unhook_syscalln(__NR_mprotect, zz_mprotect_before, 0); zz_mprotect_hooked = 0; }
+    if (zz_mprotect_hooked) { unhook_syscalln(__NR_mprotect, zz_mprotect_before, zz_mprotect_after); zz_mprotect_hooked = 0; }
     pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu mprotect_fixes=%lu\n",
             cloak_hits, zz_kill_skips, zz_mprotect_fixes);
     return 0;
