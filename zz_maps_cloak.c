@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.9");
+KPM_VERSION("1.0.10");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -151,6 +151,7 @@ static int zz_hide_ro_art(char *line, unsigned long len)
     static const char sz[]     = "c3c000";
     const char *hit, *rohit;
     unsigned long off;
+    static unsigned long diag = 0;
 
     if (len < sizeof(needle)) return 0;
     hit = zz_find(line, len, needle, sizeof(needle) - 1);
@@ -165,6 +166,9 @@ static int zz_hide_ro_art(char *line, unsigned long len)
         for (k = 0; k < sizeof(repl) - 1; k++) line[off + k] = repl[k];
     }
     cloak_hits++;
+    diag++;
+    if (diag <= 5)
+        pr_info("[zzmapscloak] ro art rewrite #%lu len=%lu\n", diag, len);
     return 1;
 }
 
@@ -302,7 +306,7 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         else zz_kill_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.7 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.10 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;
