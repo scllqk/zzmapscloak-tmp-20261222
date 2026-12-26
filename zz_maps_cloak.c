@@ -20,7 +20,7 @@
 #include <syscall.h>
 
 KPM_NAME("zzmapscloak");
-KPM_VERSION("1.0.7");
+KPM_VERSION("1.0.17");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("scllqk");
 KPM_DESCRIPTION("equal-length maps needle rewrite");
@@ -131,6 +131,44 @@ static int zz_fix_big_anon_rx(char *line, unsigned long len)
     }
 }
 
+/*
+ * 对 Vector 常驻的整文件只读 libart.so 映射（" r--" + size >= 0xc00000），
+ * 只等长替换路径中最后一位字母：libart.so -> libarX.so。
+ * 行长/行数/m->count 全不变，仅改 1 字节，使壳的 libart.so 路径匹配 miss。
+ */
+static int zz_hide_ro_art(char *line, unsigned long len)
+{
+    static const char ro_art[] = "/apex/com.android.art/lib64/libart.so";
+    static const char cloaked[] = "/apex/com.android.art/lib64/libarX.so";
+    static const char ro[] = " r--";
+    unsigned long i = 0, start = 0, end = 0;
+    const char *hit;
+    unsigned long off, k;
+    int w, h;
+
+    w = 0;
+    while (i < len && (h = zz_hexv(line[i])) >= 0 && w < 16) {
+        start = (start << 4) | (unsigned long)h;
+        i++; w++;
+    }
+    if (w == 0 || i >= len || line[i] != '-') return 0;
+    i++; w = 0;
+    while (i < len && (h = zz_hexv(line[i])) >= 0 && w < 16) {
+        end = (end << 4) | (unsigned long)h;
+        i++; w++;
+    }
+    if (w == 0 || end <= start || end - start < 0xc00000UL) return 0;
+    hit = zz_find(line, len, ro_art, sizeof(ro_art) - 1);
+    if (hit == 0) return 0;
+    if (zz_find(line, (unsigned long)(hit - line), ro, sizeof(ro) - 1) == 0) return 0;
+    off = (unsigned long)(hit - line);
+    for (k = 0; k < sizeof(ro_art) - 1; k++) {
+        if (ro_art[k] != cloaked[k]) line[off + k] = cloaked[k];
+    }
+    cloak_hits++;
+    return 1;
+}
+
 /* 只按「读进程」过滤：root shell cat /proc/<pid>/maps 仍是原始对照 */
 static int is_target_reader(void)
 {
@@ -197,6 +235,7 @@ static int zz_cloak_line(char *line, unsigned long len)
     }
     /* 必须在 needle 归一之后再调（原始行 tail 含 offset/dev/inode/path） */
     changed += zz_fix_big_anon_rx(line, len);
+    changed += zz_hide_ro_art(line, len);
     return changed;
 }
 
@@ -274,7 +313,7 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
         else zz_kill_hooked = 1;
     }
 
-    pr_info("[zzmapscloak] init version=1.0.7 target=%d "
+    pr_info("[zzmapscloak] init version=1.0.17 target=%d "
             "hooks=show_map_vma%s\n",
             target_tgid, kf_show_smap != 0 ? ",show_smap" : "");
     return 0;

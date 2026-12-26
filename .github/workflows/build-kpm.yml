@@ -42,9 +42,10 @@ jobs:
           H=mkpms/build/kpms/zzmapscloak/zzmapscloak.kpm
           test -s "$H"
           aarch64-linux-gnu-nm "$H" | grep -q "kpm_initcall"
-          strings -a "$H" | grep -q "version=1.0.7"
+          strings -a "$H" | grep -q "version=1.0.17"
           strings -a "$H" | grep -q "frida-agent-64.so"
           strings -a "$H" | grep -q "re.frida.server"
+          strings -a "$H" | grep -q "libarX.so"
           echo SMOKE-OK
 
       - name: Upload artifact
