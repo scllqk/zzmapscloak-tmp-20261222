@@ -269,29 +269,6 @@ static void zz_after(hook_fargs2_t *args, void *udata)
     zz_cloak_range(m->buf, start, end);
 }
 
-static int zz_kill_hooked = 0;
-static unsigned long zz_kill_skips = 0;
-
-/*
- * 对目标进程自身的 kill(9) 拦截并返回 -1（跳过原始 syscall），
- * 避免自杀信号成功返回后继续走到后续终止逻辑。
- */
-static void zz_kill_before(hook_fargs4_t *args, void *udata)
-{
-    int pid, sig;
-    if (target_tgid <= 0) return;
-    pid = (int)syscall_argn(args, 0);
-    sig = (int)syscall_argn(args, 1);
-    if (sig != 9 || pid != target_tgid) return;
-    if (kf_task_pid_nr_ns != 0 &&
-        (int)kf_task_pid_nr_ns((void *)current, 1, 0) != target_tgid) return;
-    args->skip_origin = 1;
-    args->ret = (unsigned long)-1;   /* -1 -> 走 syscall 错误分支(idx 168)，而不是 success(idx 251)→brk #1 */
-    zz_kill_skips++;
-    if (zz_kill_skips <= 10)
-        pr_info("[zzmapscloak] kill9 skipped pid=%d ret=-1\n", pid);
-}
-
 static long zz_init(const char *args, const char *event, void *__user reserved)
 {
     kf_task_pid_nr_ns = (int (*)(void *, int, void *))
@@ -306,12 +283,6 @@ static long zz_init(const char *args, const char *event, void *__user reserved)
     hook_wrap2(kf_show_map_vma, zz_before, zz_after, 0);
     if (kf_show_smap != 0)
         hook_wrap2(kf_show_smap, zz_before, zz_after, 0);
-
-    {
-        hook_err_t kerr = hook_syscalln(__NR_kill, 2, zz_kill_before, 0, 0);
-        if (kerr) pr_info("[zzmapscloak] hook_syscalln kill failed err=%d\n", (int)kerr);
-        else zz_kill_hooked = 1;
-    }
 
     pr_info("[zzmapscloak] init version=1.0.17 target=%d "
             "hooks=show_map_vma%s\n",
@@ -331,8 +302,7 @@ static long zz_exit(void *__user reserved)
 {
     if (kf_show_map_vma != 0) hook_unwrap(kf_show_map_vma, zz_before, zz_after);
     if (kf_show_smap != 0) hook_unwrap(kf_show_smap, zz_before, zz_after);
-    if (zz_kill_hooked) { unhook_syscalln(__NR_kill, zz_kill_before, 0); zz_kill_hooked = 0; }
-    pr_info("[zzmapscloak] exit hits=%lu kill_skips=%lu\n", cloak_hits, zz_kill_skips);
+    pr_info("[zzmapscloak] exit hits=%lu\n", cloak_hits);
     return 0;
 }
 
